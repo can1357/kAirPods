@@ -29,6 +29,18 @@ Item {
                                  ? Math.round(batteryLevels.reduce((a, b) => a + b, 0) / batteryLevels.length)
                                  : 0
     property int lowestBattery: batteryLevels.length ? Math.min(...batteryLevels) : -1
+    readonly property bool deviceConnected: !!(device && device.connected)
+
+    onDeviceConnectedChanged: {
+        if (deviceConnected && showPulseAnimation)
+            pulseAnimation.restart()
+        else
+            pulseAnimation.stop()
+    }
+    onShowPulseAnimationChanged: {
+        if (!showPulseAnimation)
+            pulseAnimation.stop()
+    }
 
     MouseArea {
         id: mouseArea
@@ -137,7 +149,8 @@ Item {
 
                 // Connection pulse
                 Rectangle {
-                    visible: showPulseAnimation && device && device.connected
+                    id: connectionPulse
+                    visible: pulseAnimation.running
                     anchors.centerIn: parent
                     width: parent.width + 2 * Math.round(parent.width * 0.15)
                     height: width
@@ -147,17 +160,15 @@ Item {
                     border.color: "#27ae60"
                     opacity: 0
 
-                    SequentialAnimation on opacity {
-                        running: parent.visible
-                        loops: Animation.Infinite
-                        NumberAnimation { to: 0.6; duration: 1500; easing.type: Easing.OutQuad }
-                        NumberAnimation { to: 0; duration: 1500; easing.type: Easing.InQuad }
-                    }
+                    ParallelAnimation {
+                        id: pulseAnimation
+                        loops: 3
 
-                    SequentialAnimation on scale {
-                        running: parent.visible
-                        loops: Animation.Infinite
-                        NumberAnimation { from: 0.8; to: 1.2; duration: 3000 }
+                        SequentialAnimation {
+                            NumberAnimation { target: connectionPulse; property: "opacity"; to: 0.6; duration: 1500; easing.type: Easing.OutQuad }
+                            NumberAnimation { target: connectionPulse; property: "opacity"; to: 0; duration: 1500; easing.type: Easing.InQuad }
+                        }
+                        NumberAnimation { target: connectionPulse; property: "scale"; from: 0.8; to: 1.2; duration: 3000 }
                     }
                 }
             }
