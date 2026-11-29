@@ -1,5 +1,6 @@
 import QtQuick
 import QtQuick.Controls
+import QtQuick.Window
 import org.kde.kirigami as Kirigami
 import "depth.js" as Depth
 
@@ -12,6 +13,8 @@ Item {
     property real size: Kirigami.Units.gridUnit * 3
     property bool inEar: true
     property bool showEarStatus: false
+
+    readonly property bool animationsActive: visible && Window.window !== null && Window.window.visible
 
     width: size
     height: size + Kirigami.Units.gridUnit * 0.8 // Extra space for bottom percentage
@@ -140,11 +143,13 @@ Item {
 
         // Charging indicator overlay
         Item {
+            id: chargingOverlay
             visible: charging
             anchors.fill: parent
 
             // Animated ring
             Rectangle {
+                visible: root.animationsActive
                 anchors.centerIn: parent
                 width: parent.width * 0.85
                 height: width
@@ -159,14 +164,14 @@ Item {
                 opacity: 0
 
                 SequentialAnimation on opacity {
-                    running: parent.visible
+                    running: chargingOverlay.visible && root.animationsActive
                     loops: Animation.Infinite
                     NumberAnimation { to: 0.6; duration: 1500; easing.type: Easing.OutQuad }
                     NumberAnimation { to: 0; duration: 1500; easing.type: Easing.InQuad }
                 }
 
                 SequentialAnimation on scale {
-                    running: parent.visible
+                    running: chargingOverlay.visible && root.animationsActive
                     loops: Animation.Infinite
                     NumberAnimation { from: 0.85; to: 1.15; duration: 3000; easing.type: Easing.InOutQuad }
                 }
@@ -174,6 +179,7 @@ Item {
 
             // Small charging icon
             Rectangle {
+                id: chargingIcon
                 anchors.horizontalCenter: parent.horizontalCenter
                 anchors.top: parent.top
                 anchors.topMargin: size * 0.15
@@ -194,8 +200,9 @@ Item {
 
                 // Gentle pulse
                 SequentialAnimation on scale {
-                    running: parent.visible
+                    running: chargingOverlay.visible && root.animationsActive
                     loops: Animation.Infinite
+                    onRunningChanged: if (!running) chargingIcon.scale = 1.0
                     NumberAnimation { to: 1.1; duration: 1000; easing.type: Easing.InOutQuad }
                     NumberAnimation { to: 1.0; duration: 1000; easing.type: Easing.InOutQuad }
                 }
@@ -205,6 +212,7 @@ Item {
 
     // Ear detection indicator
     Rectangle {
+        id: earIndicator
         visible: showEarStatus
         anchors.right: circleContainer.right
         anchors.bottom: circleContainer.bottom
@@ -228,8 +236,9 @@ Item {
 
         // Subtle pulse when in ear
         SequentialAnimation on scale {
-            running: inEar && parent.visible
+            running: inEar && earIndicator.visible && root.animationsActive
             loops: Animation.Infinite
+            onRunningChanged: if (!running) earIndicator.scale = 1.0
             NumberAnimation { to: 1.1; duration: 2000; easing.type: Easing.InOutQuad }
             NumberAnimation { to: 1.0; duration: 2000; easing.type: Easing.InOutQuad }
         }
