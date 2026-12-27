@@ -13,8 +13,6 @@
  */
 #include <errno.h>
 #include <sys/socket.h>
-#include <pipewire/array.h>
-#include <spa/utils/string.h>
 #include <libavcodec/avcodec.h>
 #include <math.h>
 #include <pipewire/pipewire.h>
@@ -23,6 +21,8 @@
 #include <string.h>
 
 #define RATE 64000
+#define STOP_DELAY 2
+#define AUDIO_TIMEOUT 3
 /* AudioSpecificConfig: AAC-ELD (object type 39), 48 kHz index, mono, 480
  * samples a frame. The decoder's rate doesn't matter: the AirPods send a
  * frame every 7.5 ms, so the samples are 64 kHz. */
@@ -46,9 +46,8 @@ typedef struct {
     struct pw_main_loop *main;
     struct pw_loop *loop;
     struct pw_stream *stream;
-    struct spa_source *stop;
-    struct pw_array links;
-    bool capturing;
+    struct spa_source *timer;
+    bool capturing, retried;
 
     float ring[RING_SIZE];
     size_t ring_read, ring_fill;
@@ -108,6 +107,14 @@ static void ring_push(HdMic *mic, const float *samples, size_t n)
     }
 }
 
+/* A single timer guards the decoder while streaming and delays STOP while idle. */
+static void arm_timer(HdMic *mic, int seconds)
+{
+    struct timespec delay = { .tv_sec = seconds };
+    if (pw_loop_update_timer(mic->loop, mic->timer, &delay, NULL, false) < 0)
+        pw_main_loop_quit(mic->main);
+}
+
 /* One SEQPACKET record per AAC-ELD access unit. All callbacks, including
  * process, run on the same loop (no PW_STREAM_FLAG_RT_PROCESS). */
 static void on_audio(void *data, int fd, uint32_t mask)
@@ -121,7 +128,7 @@ static void on_audio(void *data, int fd, uint32_t mask)
         pw_main_loop_quit(mic->main);
         return;
     }
-    if (!mic->links.size)
+    if (pw_stream_get_state(mic->stream, NULL) != PW_STREAM_STATE_STREAMING)
         return;
 
     memset(buf + len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
@@ -130,8 +137,11 @@ static void on_audio(void *data, int fd, uint32_t mask)
     if (avcodec_send_packet(mic->codec, mic->packet) < 0)
         return;
     while (avcodec_receive_frame(mic->codec, mic->frame) == 0) {
-        if (mic->frame->format == AV_SAMPLE_FMT_FLTP && mic->frame->ch_layout.nb_channels == 1)
+        if (mic->frame->format == AV_SAMPLE_FMT_FLTP && mic->frame->ch_layout.nb_channels == 1) {
+            mic->retried = false;
+            arm_timer(mic, AUDIO_TIMEOUT);
             ring_push(mic, (const float *)mic->frame->data[0], (size_t)mic->frame->nb_samples);
+        }
     }
 }
 
@@ -182,61 +192,35 @@ static void demand(HdMic *mic, bool active)
         pw_main_loop_quit(mic->main);
 }
 
-static void stop_capture(void *data, uint64_t expirations)
+static void reset_audio(HdMic *mic)
+{
+    mic->ring_fill = 0;
+    mic->primed = false;
+    mic->gain = MAX_GAIN;
+    avcodec_flush_buffers(mic->codec);
+}
+
+static void on_timeout(void *data, uint64_t expirations)
 {
     (void)expirations;
     HdMic *mic = data;
-    if (!mic->links.size)
-        demand(mic, false);
-}
+    demand(mic, false);
+    if (pw_stream_get_state(mic->stream, NULL) != PW_STREAM_STATE_STREAMING)
+        return;
 
-/* Source state alone does not track when applications stop recording.
- * Count links from this particular node, including multiple consumers. */
-static void on_global(void *data, uint32_t id, uint32_t permissions, const char *type,
-                      uint32_t version, const struct spa_dict *props)
-{
-    (void)permissions;
-    (void)version;
-    HdMic *mic = data;
-    if (strcmp(type, PW_TYPE_INTERFACE_Link) != 0 || props == NULL || mic->stream == NULL)
-        return;
-    const char *output = spa_dict_lookup(props, PW_KEY_LINK_OUTPUT_NODE);
-    uint32_t node;
-    if (!output || !spa_atou32(output, &node, 10) || node != pw_stream_get_node_id(mic->stream))
-        return;
-    uint32_t *link = pw_array_add(&mic->links, sizeof(id));
-    if (!link) {
+    /* A successful START write does not mean the earbuds are sending audio. */
+    if (mic->retried) {
+        /* Distinguish a failed uplink from a restartable PipeWire disconnect. */
+        const uint8_t unavailable = 2;
+        send(mic->fd, &unavailable, 1, MSG_NOSIGNAL);
         pw_main_loop_quit(mic->main);
         return;
     }
-    *link = id;
-    if (pw_array_get_len(&mic->links, uint32_t) == 1) {
-        pw_loop_update_timer(mic->loop, mic->stop, NULL, NULL, false);
-        mic->gain = MAX_GAIN;
-        avcodec_flush_buffers(mic->codec);
-        demand(mic, true);
-    }
-}
-
-static void on_global_remove(void *data, uint32_t id)
-{
-    HdMic *mic = data;
-    uint32_t *link;
-    pw_array_for_each(link, &mic->links) {
-        if (*link != id)
-            continue;
-        pw_array_remove(&mic->links, link);
-        if (!mic->links.size) {
-            /* Avoid rapid STOP/START when an app reopens its input. Discard
-             * audio immediately so it cannot leak into the next recording. */
-            mic->ring_fill = 0;
-            mic->primed = false;
-            struct timespec delay = { .tv_sec = 2 };
-            if (pw_loop_update_timer(mic->loop, mic->stop, &delay, NULL, false) < 0)
-                demand(mic, false);
-        }
-        break;
-    }
+    pw_log_warn("No decoded HD microphone audio, restarting capture");
+    mic->retried = true;
+    reset_audio(mic);
+    demand(mic, true);
+    arm_timer(mic, AUDIO_TIMEOUT);
 }
 
 static void on_error(void *data, uint32_t id, int seq, int res, const char *message)
@@ -251,11 +235,21 @@ static void on_error(void *data, uint32_t id, int seq, int res, const char *mess
 static void on_state(void *data, enum pw_stream_state old,
                      enum pw_stream_state state, const char *error)
 {
-    (void)old;
     (void)error;
     HdMic *mic = data;
-    if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED)
+    if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED) {
         pw_main_loop_quit(mic->main);
+    } else if (state == PW_STREAM_STATE_STREAMING) {
+        mic->retried = false;
+        mic->gain = MAX_GAIN;
+        demand(mic, true);
+        arm_timer(mic, AUDIO_TIMEOUT);
+    } else if (old == PW_STREAM_STATE_STREAMING) {
+        /* Only the radio command gets a grace period. Discard audio immediately. */
+        pw_stream_flush(mic->stream, false);
+        reset_audio(mic);
+        arm_timer(mic, STOP_DELAY);
+    }
 }
 
 static const struct pw_core_events core_events = {
@@ -264,15 +258,10 @@ static const struct pw_core_events core_events = {
 static const struct pw_stream_events stream_events = {
     PW_VERSION_STREAM_EVENTS, .process = on_process, .state_changed = on_state,
 };
-static const struct pw_registry_events registry_events = {
-    PW_VERSION_REGISTRY_EVENTS,
-    .global = on_global,
-    .global_remove = on_global_remove,
-};
 
 static int run_source(HdMic *mic, struct pw_core *core, const char *node, const char *description)
 {
-    struct spa_hook core_listener, stream_listener, registry_listener;
+    struct spa_hook core_listener, stream_listener;
     pw_core_add_listener(core, &core_listener, &core_events, mic);
     mic->stream = pw_stream_new(core, "kAirPods HD microphone",
         pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio",
@@ -280,7 +269,9 @@ static int run_source(HdMic *mic, struct pw_core *core, const char *node, const 
                           PW_KEY_NODE_NAME, node,
                           PW_KEY_NODE_DESCRIPTION, description,
                           PW_KEY_MEDIA_ICON_NAME, "audio-headset",
-                          PW_KEY_PRIORITY_SESSION, "2020",
+                          /* Let PipeWire track active clients, including pause and resume. */
+                          PW_KEY_NODE_PAUSE_ON_IDLE, "true",
+                          PW_KEY_PRIORITY_SESSION, "1",
                           NULL));
     int result = -ENOMEM;
     if (!mic->stream)
@@ -303,15 +294,7 @@ static int run_source(HdMic *mic, struct pw_core *core, const char *node, const 
     if (result < 0)
         goto done;
 
-    struct pw_registry *registry = pw_core_get_registry(core, PW_VERSION_REGISTRY, 0);
-    if (!registry) {
-        result = -ENOMEM;
-        goto done;
-    }
-    pw_registry_add_listener(registry, &registry_listener, &registry_events, mic);
     result = pw_main_loop_run(mic->main);
-    spa_hook_remove(&registry_listener);
-    pw_proxy_destroy((struct pw_proxy *)registry);
 done:
     if (mic->stream)
         pw_stream_destroy(mic->stream);
@@ -323,7 +306,7 @@ done:
  * the loop even with no listeners. No process-wide signal handlers. */
 int kairpods_mic_run(int fd, const char *node, const char *description)
 {
-    HdMic mic = { .fd = fd, .links = PW_ARRAY_INIT(16) };
+    HdMic mic = { .fd = fd };
     int result = -ENOTSUP;
     if (!open_decoder(&mic))
         goto done;
@@ -334,9 +317,9 @@ int kairpods_mic_run(int fd, const char *node, const char *description)
         mic.loop = pw_main_loop_get_loop(mic.main);
         struct spa_source *io = pw_loop_add_io(mic.loop, fd, SPA_IO_IN | SPA_IO_HUP | SPA_IO_ERR,
                                                false, on_audio, &mic);
-        mic.stop = pw_loop_add_timer(mic.loop, stop_capture, &mic);
+        mic.timer = pw_loop_add_timer(mic.loop, on_timeout, &mic);
         struct pw_context *context = pw_context_new(mic.loop, NULL, 0);
-        if (context && io && mic.stop) {
+        if (context && io && mic.timer) {
             struct pw_core *core = pw_context_connect(context, NULL, 0);
             if (core) {
                 result = run_source(&mic, core, node, description);
@@ -347,15 +330,14 @@ int kairpods_mic_run(int fd, const char *node, const char *description)
         }
         if (context)
             pw_context_destroy(context);
-        if (mic.stop)
-            pw_loop_destroy_source(mic.loop, mic.stop);
+        if (mic.timer)
+            pw_loop_destroy_source(mic.loop, mic.timer);
         if (io)
             pw_loop_destroy_source(mic.loop, io);
         pw_main_loop_destroy(mic.main);
     }
     pw_deinit();
 done:
-    pw_array_clear(&mic.links);
     avcodec_free_context(&mic.codec);
     av_packet_free(&mic.packet);
     av_frame_free(&mic.frame);

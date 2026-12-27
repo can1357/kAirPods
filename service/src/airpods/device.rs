@@ -20,7 +20,7 @@ use log::{debug, error, info, warn};
 use serde_json::json;
 use smol_str::{SmolStr, ToSmolStr};
 use tokio::{
-   sync::{RwLock, oneshot},
+   sync::{RwLock, oneshot, watch},
    task::{JoinHandle, JoinSet},
    time,
 };
@@ -298,8 +298,11 @@ impl AirPods {
       // Create L2CAP connection
       let mut jset = JoinSet::new();
 
-      // Perform handshake
-      let (receiver, sender) = self.start_connection(&mut jset, hd_mic).await?;
+      // Readiness belongs to this connection, even if the previous battery is cached.
+      let (battery, ready) = watch::channel(());
+      // Only advertise the experimental uplink on AirPods Pro 2 and Pro 3.
+      let hd_mic = hd_mic && matches!(self.0.product_id, Some(0x2014 | 0x2024 | 0x2027));
+      let (receiver, sender) = self.start_connection(&mut jset, hd_mic, ready).await?;
 
       // Start packet processor with direct access to fields
       let jhandle = self.start_packet_processor(
@@ -307,8 +310,15 @@ impl AirPods {
          event_tx.clone(),
          #[cfg(feature = "hd-mic")]
          hd_mic.then(|| {
-            super::hd_mic::Microphone::new(&mut jset, sender.clone(), self.address(), &self.name())
+            super::hd_mic::Microphone::new(
+               &mut jset,
+               sender.clone(),
+               self.address(),
+               &self.name(),
+               battery.subscribe(),
+            )
          }),
+         battery,
       );
 
       // Store connection state
@@ -357,6 +367,7 @@ impl AirPods {
       &self,
       jset: &mut JoinSet<()>,
       hd_mic: bool,
+      mut ready: watch::Receiver<()>,
    ) -> Result<(L2CapReceiver, L2CapSender)> {
       async fn wait_for_ack<T>(tx: &mut oneshot::Receiver<T>) -> Result<T> {
          time::timeout(Duration::from_secs(5), tx)
@@ -405,35 +416,22 @@ impl AirPods {
          return Err(e);
       }
 
-      // Schedule retry for notifications with battery status check
-      let weak = WeakAirPods::new(self);
       let mac = self.address();
-      info!("{mac}: Handshake sequence completed");
-      jset.spawn({
-            let sender = sender.clone();
-            async move {
-                const RETRY_SCHEDULE: &[Duration] = &[
-                    Duration::from_secs(2),
-                    Duration::from_secs(3),
-                    Duration::from_secs(5),
-                    Duration::from_secs(10),
-                ];
-
-                time::sleep(Duration::from_secs(1)).await;
-                for (i, delay) in RETRY_SCHEDULE.iter().enumerate() {
-                    if let Some(this) = weak.upgrade()
-                        && this.battery_info().is_some() {
-                            info!("{mac}: Battery status established after {i} retries!");
-                            return;
-                        }
-                    warn!(
-                        "{mac}: [Retry {i}] No battery status received after notification request, retrying in {delay:?}..."
-                    );
-                    let _ = sender.send(PKT_REQUEST_NOTIFY).await;
-                    time::sleep(*delay).await;
-                }
+      let notify = sender.clone();
+      jset.spawn(async move {
+         for delay in [1, 2, 3, 5] {
+            if time::timeout(Duration::from_secs(delay), ready.changed())
+               .await
+               .is_ok()
+            {
+               return;
             }
-        });
+            warn!("{mac}: No battery status yet, retrying notification request");
+            if notify.send(PKT_REQUEST_NOTIFY).await.is_err() {
+               return;
+            }
+         }
+      });
       Ok((receiver, sender))
    }
 
@@ -441,7 +439,8 @@ impl AirPods {
       &self,
       mut rx: l2cap::L2CapReceiver,
       event_tx: EventSender,
-      #[cfg(feature = "hd-mic")] mut mic: Option<super::hd_mic::Microphone>,
+      #[cfg(feature = "hd-mic")] mic: Option<super::hd_mic::Microphone>,
+      battery: watch::Sender<()>,
    ) -> JoinHandle<Option<AirPodsError>> {
       let addr = self.address();
       let weak = WeakAirPods::new(self);
@@ -458,13 +457,7 @@ impl AirPods {
                      continue;
                   }
                   if let Some(this) = weak.upgrade() {
-                     this.process_packet(
-                        addr,
-                        packet,
-                        &event_tx,
-                        #[cfg(feature = "hd-mic")]
-                        mic.as_mut(),
-                     );
+                     this.process_packet(addr, packet, &event_tx, &battery);
                   } else {
                      warn!("{addr}: Airpod instance was dropped");
                      break;
@@ -528,16 +521,13 @@ impl AirPods {
       address: Address,
       packet: Packet,
       event_tx: &EventSender,
-      #[cfg(feature = "hd-mic")] mic: Option<&mut super::hd_mic::Microphone>,
+      ready: &watch::Sender<()>,
    ) {
       // Battery status
       if packet.starts_with(HDR_BATTERY_STATE) {
          match parser::parse_battery_status(&packet) {
             Ok(battery) => {
-               #[cfg(feature = "hd-mic")]
-               if let Some(mic) = mic {
-                  mic.ready();
-               }
+               let _ = ready.send(());
                debug!(
                   "Battery updated for {}: L:{}% R:{}% C:{}%",
                   address, battery.left.level, battery.right.level, battery.case.level
@@ -701,6 +691,32 @@ impl AirPods {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn reconnect_needs_a_fresh_valid_battery_packet_even_if_unchanged() {
+      struct IgnoreEvents;
+      impl crate::event::EventBus for IgnoreEvents {
+         fn emit(&self, _: &AirPods, _: AirPodsEvent) {}
+      }
+
+      let device = AirPods::new(Address::default(), "test".into(), None, None);
+      let events: EventSender = Arc::new(IgnoreEvents);
+      let mut packet = Packet::from_slice(HDR_BATTERY_STATE);
+      packet.extend_from_slice(&[1, 2, 1, 88, 1, 1]);
+      device.update_battery_info(parser::parse_battery_status(&packet).unwrap());
+
+      let (battery, retries) = watch::channel(());
+      let mic = battery.subscribe();
+      device.process_packet(
+         device.address(),
+         Packet::from_slice(HDR_BATTERY_STATE),
+         &events,
+         &battery,
+      );
+      assert!(!retries.has_changed().unwrap() && !mic.has_changed().unwrap());
+      device.process_packet(device.address(), packet, &events, &battery);
+      assert!(retries.has_changed().unwrap() && mic.has_changed().unwrap());
+   }
 
    #[tokio::test]
    async fn connected_since_is_serialized_and_cleared_on_disconnect() {

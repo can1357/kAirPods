@@ -4,25 +4,39 @@
 
 use super::*;
 use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 
-fn consumer(name: &str) -> Child {
-   Command::new("pw-cat")
-      .args([
-         "--record",
-         "--target=0",
-         "--channels=1",
-         "--rate=16000",
-         "--format=f32",
-         "--latency=20ms",
-         "--properties",
-         &format!("{{ node.name = {name} }}"),
-         "-",
-      ])
+async fn consumer(mic: &str, name: &str) -> Child {
+   let recorder =
+      std::path::PathBuf::from(std::env::var_os("PIPEWIRE_RUNTIME_DIR").unwrap()).join("recorder");
+   let child = Command::new(recorder)
+      .arg(name)
+      .stdin(Stdio::piped())
       .stdout(Stdio::piped())
       .kill_on_drop(true)
       .spawn()
+      .unwrap();
+   let input = port("-i", name).await;
+   assert!(
+      Command::new("pw-link")
+         .args([mic, &input])
+         .status()
+         .await
+         .unwrap()
+         .success()
+   );
+   child
+}
+
+async fn active(child: &mut Child, active: bool) {
+   child
+      .stdin
+      .as_mut()
       .unwrap()
+      .write_u8(if active { b'1' } else { b'0' })
+      .await
+      .unwrap();
 }
 
 async fn port(flag: &str, prefix: &str) -> String {
@@ -37,16 +51,12 @@ async fn port(flag: &str, prefix: &str) -> String {
    panic!("Missing PipeWire port for {prefix}");
 }
 
-async fn link(mic: &str, name: &str) {
-   let input = port("-i", name).await;
-   assert!(
-      Command::new("pw-link")
-         .args([mic, &input])
-         .status()
-         .await
-         .unwrap()
-         .success()
-   );
+async fn expect_command(commands: &mut mpsc::Receiver<Packet>, expected: &[u8]) {
+   let packet = time::timeout(Duration::from_secs(4), commands.recv())
+      .await
+      .unwrap()
+      .unwrap();
+   assert_eq!(packet.as_slice(), expected);
 }
 
 #[tokio::test]
@@ -58,51 +68,81 @@ async fn private_pipewire() {
    );
    let (sender, mut commands) = L2CapSender::mock();
    let mut tasks = JoinSet::new();
-   let mut mic = Microphone::new(&mut tasks, sender, Address::default(), "Test AirPods");
-   mic.ready();
+   let (battery, ready) = watch::channel(());
+   let mic = Microphone::new(
+      &mut tasks,
+      sender,
+      Address::default(),
+      "Test AirPods",
+      ready,
+   );
+   battery.send(()).unwrap();
    let output = port("-o", "kairpods_hd_mic.").await;
    assert!(commands.try_recv().is_err());
-   let mut first = consumer("first");
-   link(&output, "first").await;
-   let timeout = Duration::from_secs(4);
+   let mut first = consumer(&output, "first").await;
+   assert!(
+      time::timeout(Duration::from_millis(200), commands.recv())
+         .await
+         .is_err()
+   );
+   active(&mut first, true).await;
+   expect_command(&mut commands, START).await;
+   let mut second = consumer(&output, "second").await;
+   active(&mut second, true).await;
+   let pcm = second.stdout.as_mut().unwrap();
+   let timeout = Duration::from_secs(2);
    assert_eq!(
-      time::timeout(timeout, commands.recv())
+      time::timeout(timeout, pcm.read_u8())
          .await
          .unwrap()
-         .unwrap()
-         .as_slice(),
-      START
+         .unwrap(),
+      0
    );
-   let mut second = consumer("second");
-   link(&output, "second").await;
-   first.kill().await.unwrap();
+   active(&mut first, false).await;
 
-   // The second consumer must still get decoded, resampled audio.
-   let mut buf = [0u8; 1024];
-   let mut pcm = second.stdout.take().unwrap();
-   let mut samples = Vec::new();
-   for _ in 0..20 {
-      mic.audio(Packet::from_slice(FIXTURE));
-      if let Ok(Ok(n)) = time::timeout(Duration::from_millis(30), pcm.read(&mut buf)).await {
-         samples.extend_from_slice(&buf[..n]);
+   // The remaining active consumer still gets the decoded 16 kHz signal.
+   time::timeout(timeout, async {
+      loop {
+         mic.audio(Packet::from_slice(FIXTURE));
+         if pcm.read_u8().await.unwrap() == 1 {
+            break;
+         }
       }
+   })
+   .await
+   .expect("no decoded audio");
+   active(&mut second, false).await;
+   // Delayed frames during the STOP grace period must not reach the next client.
+   time::sleep(Duration::from_millis(250)).await;
+   for _ in 0..3 {
+      mic.audio(Packet::from_slice(FIXTURE));
    }
-   let nonzero = samples.chunks_exact(4).any(|bytes| {
-      let sample = f32::from_ne_bytes(bytes.try_into().unwrap());
-      sample.is_finite() && sample.abs() > 1e-7
-   });
-   assert!(nonzero, "no decoded audio in {} bytes", samples.len());
-   assert!(commands.try_recv().is_err());
+   expect_command(&mut commands, STOP).await;
+   first.kill().await.unwrap();
    second.kill().await.unwrap();
-   assert_eq!(
-      time::timeout(timeout, commands.recv())
-         .await
-         .unwrap()
-         .unwrap()
-         .as_slice(),
-      STOP
-   );
-   tasks.shutdown().await;
+
+   // No decoded frames. Retry once in place, then stop the silent source.
+   let mut stalled = consumer(&output, "stalled").await;
+   active(&mut stalled, true).await;
+   expect_command(&mut commands, START).await;
+   let mut buffers = [0; 8];
+   time::timeout(
+      timeout,
+      stalled.stdout.as_mut().unwrap().read_exact(&mut buffers),
+   )
+   .await
+   .unwrap()
+   .unwrap();
+   assert_eq!(buffers, [0; 8], "received audio from a paused session");
+   expect_command(&mut commands, STOP).await;
+   expect_command(&mut commands, START).await;
+   expect_command(&mut commands, STOP).await;
+   time::timeout(timeout, tasks.join_next())
+      .await
+      .unwrap()
+      .unwrap()
+      .unwrap();
+   stalled.kill().await.unwrap();
    for _ in 0..50 {
       let ports = Command::new("pw-link").arg("-o").output().await.unwrap();
       if ports.status.success() && !String::from_utf8_lossy(&ports.stdout).contains(&output) {
@@ -110,7 +150,7 @@ async fn private_pipewire() {
       }
       time::sleep(Duration::from_millis(40)).await;
    }
-   panic!("Source still published after disconnect");
+   panic!("Source still published after capture failed");
 }
 
 // SPDX-FileCopyrightText: 2024 EarPort Contributors

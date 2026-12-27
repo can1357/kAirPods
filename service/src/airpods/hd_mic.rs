@@ -16,7 +16,7 @@ use socket2::{Domain, SockRef, Socket, Type};
 use tokio::{
    io::AsyncReadExt,
    net::UnixStream,
-   sync::{mpsc, oneshot},
+   sync::{mpsc, watch},
    task::JoinSet,
    time,
 };
@@ -45,7 +45,6 @@ fn frames(packet: &[u8]) -> impl Iterator<Item = &[u8]> {
 }
 
 pub(super) struct Microphone {
-   ready: Option<oneshot::Sender<()>>,
    packets: mpsc::Sender<Packet>,
 }
 
@@ -55,14 +54,14 @@ impl Microphone {
       sender: L2CapSender,
       address: Address,
       name: &str,
+      mut ready: watch::Receiver<()>,
    ) -> Self {
-      let (ready, wait) = oneshot::channel();
       // Dropping audio on overload is preferable to blocking AAP control packets.
       let (packets, mut rx) = mpsc::channel(4);
       let description = format!("{} (HD)", name.replace('\0', ""));
       tasks.spawn(async move {
          // The AirPods can stall if START precedes the first battery notification.
-         if wait.await.is_err() {
+         if ready.changed().await.is_err() {
             return;
          }
          let mut retry = Duration::from_secs(5);
@@ -81,20 +80,11 @@ impl Microphone {
             retry = (retry * 2).min(Duration::from_secs(60));
          }
       });
-      Self {
-         ready: Some(ready),
-         packets,
-      }
-   }
-
-   pub(super) fn ready(&mut self) {
-      if let Some(ready) = self.ready.take() {
-         let _ = ready.send(());
-      }
+      Self { packets }
    }
 
    pub(super) fn audio(&self, packet: Packet) {
-      if self.ready.is_none() && packet.starts_with(AUDIO) {
+      if packet.starts_with(AUDIO) {
          let _ = self.packets.try_send(packet);
       }
    }
@@ -140,7 +130,15 @@ async fn serve(
    loop {
       tokio::select! {
          demand = source.read_u8() => {
-            let demand = demand? != 0;
+            let demand = match demand? {
+               0 => false,
+               1 => true,
+               2 => {
+                  warn!("{address}: No decoded HD microphone audio after retry. Reconnect to try again.");
+                  return Ok(());
+               }
+               _ => return Err(io::Error::other("invalid HD microphone request").into()),
+            };
             if demand != *recording {
                sender.send(if demand { START } else { STOP }).await?;
                *recording = demand;

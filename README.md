@@ -136,9 +136,10 @@ update. The case level may disappear again when neither earbud is in the case.
 
 This optional service feature publishes a separate **AirPods name (HD)**
 input in PipeWire. It uses the AirPods' AAC-ELD microphone stream over the
-existing Bluetooth control connection. The headset must support this
-undocumented stream. Playback keeps its A2DP codec, including SBC or AAC
-when provided by your distribution.
+existing Bluetooth control connection. The service offers this experimental
+input only for recognized AirPods Pro 2 and Pro 3 models. Firmware support
+for the undocumented stream may vary. Playback uses the system's A2DP
+codec, including SBC or AAC when available.
 
 The default build and installer leave this feature out. To try it with an
 existing installation, install the [build prerequisites](#-development-packages)
@@ -162,16 +163,21 @@ systemctl --user stop kairpodsd.service
 
 Select **High Fidelity Playback (A2DP)** and the input ending in **(HD)**
 in Plasma's Sound settings. Choosing the ordinary Bluetooth microphone can
-still switch to call audio. The first link to the HD input starts capture.
-This includes input level meters. Audio is discarded as soon as the last
-link closes, with a two-second delay before sending the stop command to
-avoid repeated starts when apps reopen their input.
+still switch to call audio. The HD input has low priority so you can choose
+it explicitly. An active recorder or input level meter starts capture.
+When the last recorder pauses or closes, the service discards audio
+immediately and waits two seconds before sending the stop command.
+
+If the decoder receives no usable frames for three seconds, the service
+restarts capture once. After another three seconds without frames it logs
+a warning and removes the input until the AirPods reconnect. Check the
+selected input again before resuming dictation.
 
 To finish the test, press Ctrl+C, remove the setting and run
 `systemctl --user start kairpodsd.service`. To test without hardware,
 run `cargo test --locked --features hd-mic` and `tests/hd-mic.sh` from
 `service/`. The latter uses a private server and needs `pipewire`,
-`pw-cat` and `pw-link`.
+`pw-link` and a C compiler.
 
 Protocol credit goes to [LibrePods and LuanAdemi](https://github.com/librepods-org/librepods/pull/655).
 The PipeWire and FFmpeg implementation and test fixture are adapted from

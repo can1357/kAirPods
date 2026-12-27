@@ -29,4 +29,5 @@ EOF
 pipewire -c "$runtime/test.conf" &
 server=$!
 trap 'kill "$server" 2>/dev/null || true; wait "$server" || true; rm -rf "$runtime"' EXIT
+cc -o "$runtime/recorder" tests/recorder.c $(pkg-config --cflags --libs libpipewire-0.3)
 cargo test --locked --features hd-mic private_pipewire -- --ignored --nocapture
