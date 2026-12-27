@@ -803,9 +803,11 @@ impl ManagerActor {
       let airpods = device.device.clone();
       let event_tx = self.event_tx.clone();
       let loopback = self.loopback_tx.clone();
+      let hd_mic = cfg!(feature = "hd-mic") && self.config.hd_mic;
 
       let handle = tokio::spawn(async move {
-         let err = match time::timeout(AAP_CONNECTION_TIMEOUT, airpods.connect(&event_tx)).await {
+         let connect = airpods.connect(&event_tx, hd_mic);
+         let err = match time::timeout(AAP_CONNECTION_TIMEOUT, connect).await {
             Ok(Err(e)) => {
                warn!("Failed to establish AAP connection to {addr}: {e}");
                Some(e)

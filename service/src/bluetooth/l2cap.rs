@@ -17,14 +17,17 @@ use tokio::{
    time,
 };
 
-use crate::error::{AirPodsError, Result};
+use crate::{
+   airpods::protocol::HDR_MIC,
+   error::{AirPodsError, Result},
+};
 
 pub type Packet = SmallVec<[u8; 32]>;
 
 /// PSM (Protocol Service Multiplexer) for `AirPods` control channel
 const PSM_CONTROL: u16 = 0x1001;
-/// Maximum transmission unit for L2CAP packets
-const L2CAP_MTU: usize = 672;
+/// AAP microphone packets can exceed 1 KiB. A short SEQPACKET read loses the tail.
+const RECV_BUFFER_SIZE: usize = 4096;
 /// Timeout for write operations
 const WRITE_TIMEOUT: Duration = Duration::from_secs(25);
 /// Timeout for connection attempts
@@ -61,6 +64,22 @@ pub struct L2CapSender {
 }
 
 impl L2CapSender {
+   /// Record outgoing commands without opening a Bluetooth socket.
+   #[cfg(all(test, feature = "hd-mic"))]
+   pub(crate) fn mock() -> (Self, mpsc::Receiver<Packet>) {
+      let (tx, mut rx) = mpsc::channel(8);
+      let (packets, received) = mpsc::channel(8);
+      tokio::spawn(async move {
+         while let Some(Command::Send { data, then }) = rx.recv().await {
+            if packets.send(data).await.is_err() {
+               break;
+            }
+            let _ = then.send(Ok(()));
+         }
+      });
+      (Self { tx }, received)
+   }
+
    pub fn is_connected(&self) -> bool {
       !self.tx.is_closed()
    }
@@ -193,7 +212,7 @@ async fn recv_thread(
    sp: Arc<SeqPacket>,
    mut hooks: Hooks,
 ) {
-   let mut stack = [0u8; L2CAP_MTU];
+   let mut stack = [0u8; RECV_BUFFER_SIZE];
    while let Ok(n) = sp.recv(&mut stack).await {
       if n == 0 {
          warn!("Connection lost");
@@ -201,7 +220,10 @@ async fn recv_thread(
          return;
       }
       let recvd = &stack[..n];
-      debug!("← {adr}: {}", hex::encode(recvd));
+      // Never include microphone payloads in logs, even in debug builds.
+      if !recvd.starts_with(HDR_MIC) {
+         debug!("← {adr}: {}", hex::encode(recvd));
+      }
       let bytes = Packet::from_slice(recvd);
       hooks.passthrough(&bytes);
       if let Err(e) = tx.send(Ok(bytes)).await {

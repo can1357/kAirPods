@@ -31,6 +31,10 @@ pub struct Config {
    #[serde(default = "default_export_bluez_battery")]
    pub export_bluez_battery: bool,
 
+   /// Publish an experimental PipeWire microphone alongside A2DP.
+   #[serde(default)]
+   pub hd_mic: bool,
+
    #[serde(default)]
    pub log_filter: Option<SmolStr>,
 }
@@ -71,6 +75,7 @@ impl Default for Config {
          reconnect_delay_sec: default_reconnect_delay(),
          notification_retries: default_notification_retries(),
          export_bluez_battery: default_export_bluez_battery(),
+         hd_mic: false,
          log_filter: None,
       }
    }

@@ -16,7 +16,15 @@ readme = "../README.md"
 keywords = ["kde", "plasma", "airpods", "bluetooth", "dbus"]
 categories = ["hardware-support", "os::linux-apis"]
 
+[features]
+hd-mic = ["dep:cc", "dep:pkg-config", "dep:socket2"]
+
+[build-dependencies]
+cc = { version = "1", optional = true }
+pkg-config = { version = "0.3", optional = true }
+
 [dependencies]
+socket2 = { version = "0.6", features = ["all"], optional = true }
 tokio = { version = "1.47", features = ["full"] }
 zbus = { version = "5.9", features = ["tokio"] }
 bluer = { version = "0.17", features = ["l2cap", "bluetoothd"] }

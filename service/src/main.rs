@@ -65,6 +65,9 @@ async fn main() -> Result<()> {
    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default_filter))
       .init();
    info!("Starting kAirPods D-Bus service...");
+   if config.hd_mic && !cfg!(feature = "hd-mic") {
+      warn!("Ignoring hd_mic: kairpodsd was built without the hd-mic feature");
+   }
 
    if let Some(err) = config_err {
       warn!("Failed to load configuration: {err:?}");

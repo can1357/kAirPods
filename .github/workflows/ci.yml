@@ -115,6 +115,15 @@ jobs:
         working-directory: service
         run: cargo build --release --verbose
 
+      - name: Test optional HD microphone on a private PipeWire server
+        working-directory: service
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            libpipewire-0.3-dev libavcodec-dev libavutil-dev pipewire-bin
+          cargo clippy --locked --features hd-mic -- -D warnings
+          cargo test --locked --features hd-mic
+          tests/hd-mic.sh
+
   ###############################################################################
   # 3. Static validation of project layout
   ###############################################################################

@@ -21,15 +21,22 @@ use crate::bluetooth::l2cap::Packet;
 pub const PKT_HANDSHAKE: &[u8] = &[
    0x00, 0x00, 0x04, 0x00, 0x01, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
-pub const PKT_SET_FEATURES: &[u8] = &[
-   0x04, 0x00, 0x04, 0x00, 0x4d, 0x00, 0xd7, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-];
+/// Preserve the original capability mask unless the HD microphone was requested.
+/// EarPort and LibrePods advertise 0xff when using the microphone stream.
+pub const fn set_features_packet(hd_mic: bool) -> [u8; 14] {
+   let mask = if hd_mic { 0xff } else { 0xd7 };
+   [
+      0x04, 0x00, 0x04, 0x00, 0x4d, 0x00, mask, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+   ]
+}
+
 pub const PKT_REQUEST_NOTIFY: &[u8] = &[
    0x04, 0x00, 0x04, 0x00, 0x0f, 0x00, 0xff, 0xff, 0xff, 0xff, 0xff,
 ];
 
 // Parsing headers
 pub const HDR_BATTERY_STATE: &[u8] = b"\x04\x00\x04\x00\x04\x00";
+pub const HDR_MIC: &[u8] = b"\x04\x00\x04\x00\x58\x00";
 pub const HDR_NOISE_CTL: &[u8] = b"\x04\x00\x04\x00\x09\x00\x0D";
 pub const HDR_CMD_CTL: &[u8] = b"\x04\x00\x04\x00\x09\x00";
 
@@ -561,6 +568,17 @@ impl FeatureCmd {
 #[cfg(test)]
 mod tests {
    use super::*;
+
+   #[test]
+   fn hd_mic_is_opt_in() {
+      let defaults = crate::config::Config::default();
+      let existing: crate::config::Config = toml::from_str("poll_interval = 30").unwrap();
+      assert!(!defaults.hd_mic && !existing.hd_mic);
+      let enabled: crate::config::Config = toml::from_str("hd_mic = true").unwrap();
+      assert!(enabled.hd_mic);
+      assert_eq!(set_features_packet(false)[6], 0xd7);
+      assert_eq!(set_features_packet(true)[6], 0xff);
+   }
 
    #[test]
    fn test_aggregate_percentage_headphone() {
