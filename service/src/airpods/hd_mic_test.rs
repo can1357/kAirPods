@@ -3,14 +3,17 @@
 //! and no Bluetooth hardware. See tests/hd-mic.sh.
 
 use super::*;
+use std::path::PathBuf;
 use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::{Child, Command};
 
+fn runtime() -> PathBuf {
+   PathBuf::from(std::env::var_os("PIPEWIRE_RUNTIME_DIR").unwrap())
+}
+
 async fn consumer(mic: &str, name: &str) -> Child {
-   let recorder =
-      std::path::PathBuf::from(std::env::var_os("PIPEWIRE_RUNTIME_DIR").unwrap()).join("recorder");
-   let child = Command::new(recorder)
+   let child = Command::new(runtime().join("recorder"))
       .arg(name)
       .stdin(Stdio::piped())
       .stdout(Stdio::piped())
@@ -57,6 +60,20 @@ async fn expect_command(commands: &mut mpsc::Receiver<Packet>, expected: &[u8]) 
       .unwrap()
       .unwrap();
    assert_eq!(packet.as_slice(), expected);
+}
+
+const RESTART: &str = "suspend-sink 42 1\nsuspend-sink 42 0\n";
+
+async fn expect_restarts(count: usize) {
+   let expected = RESTART.repeat(count);
+   let path = runtime().join("playback.log");
+   time::timeout(Duration::from_secs(3), async {
+      while std::fs::read_to_string(&path).unwrap_or_default() != expected {
+         time::sleep(Duration::from_millis(25)).await;
+      }
+   })
+   .await
+   .expect("unexpected A2DP recovery commands");
 }
 
 #[tokio::test]
@@ -118,6 +135,13 @@ async fn private_pipewire() {
       mic.audio(Packet::from_slice(FIXTURE));
    }
    expect_command(&mut commands, STOP).await;
+   // After a real stop, restart only the mock headset and leave it resumed.
+   expect_restarts(1).await;
+   // Reopening shortly after another STOP must cancel the pending restart.
+   active(&mut first, true).await;
+   expect_command(&mut commands, START).await;
+   active(&mut first, false).await;
+   expect_command(&mut commands, STOP).await;
    first.kill().await.unwrap();
    second.kill().await.unwrap();
 
@@ -137,11 +161,17 @@ async fn private_pipewire() {
    expect_command(&mut commands, STOP).await;
    expect_command(&mut commands, START).await;
    expect_command(&mut commands, STOP).await;
+   // Neither the quick reopen nor the automatic STOP/START retry interrupted audio.
+   assert_eq!(
+      std::fs::read_to_string(runtime().join("playback.log")).unwrap(),
+      RESTART
+   );
    time::timeout(timeout, tasks.join_next())
       .await
       .unwrap()
       .unwrap()
       .unwrap();
+   expect_restarts(2).await;
    stalled.kill().await.unwrap();
    for _ in 0..50 {
       let ports = Command::new("pw-link").arg("-o").output().await.unwrap();

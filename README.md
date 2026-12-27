@@ -168,6 +168,14 @@ it explicitly. An active recorder or input level meter starts capture.
 When the last recorder pauses or closes, the service discards audio
 immediately and waits two seconds before sending the stop command.
 
+Some AirPods play in only one ear after the HD mic stops. If the same
+pair is playing over A2DP 800 ms after the stop, the service briefly
+suspends and resumes that output. Expect a short gap (about 400 ms).
+Reopening the mic during the wait cancels recovery. This workaround uses
+`pactl` with JSON support (`pulseaudio-utils` on Debian) and follows
+[LibrePods #888](https://github.com/librepods-org/librepods/pull/888).
+Without `pactl` the mic still works, but recovery is skipped.
+
 If the decoder receives no usable frames for three seconds, the service
 restarts capture once. After another three seconds without frames it logs
 a warning and removes the input until the AirPods reconnect. Check the

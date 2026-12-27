@@ -4,6 +4,18 @@ set -eu
 runtime=$(mktemp -d)
 export PIPEWIRE_RUNTIME_DIR=$runtime XDG_RUNTIME_DIR=$runtime PIPEWIRE_REMOTE=kairpods-test
 export XDG_CONFIG_HOME=$runtime/config
+# Never touch a desktop sink. The stub records the transport commands for Rust.
+export PULSE_SERVER=unix:$runtime/no-pulse-server
+cat > "$runtime/pactl" <<'EOF'
+#!/bin/sh
+case "$*" in
+    "--format=json list sinks")
+        echo '[{"index":42,"state":"RUNNING","properties":{"api.bluez5.profile":"a2dp-sink","api.bluez5.address":"00:00:00:00:00:00"}}]' ;;
+    *) echo "$*" >> "$PIPEWIRE_RUNTIME_DIR/playback.log" ;;
+esac
+EOF
+chmod +x "$runtime/pactl"
+export PATH="$runtime:$PATH"
 mkdir -p "$XDG_CONFIG_HOME/pipewire/client.conf.d"
 echo 'stream.properties = { adapter.auto-port-config = { mode = dsp } }' > "$XDG_CONFIG_HOME/pipewire/client.conf.d/ports.conf"
 cat > "$runtime/test.conf" <<'EOF'

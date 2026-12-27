@@ -11,6 +11,10 @@ use std::{
 };
 
 use bluer::Address;
+use futures::{
+   FutureExt,
+   future::{Fuse, FusedFuture},
+};
 use log::{debug, warn};
 use socket2::{Domain, SockRef, Socket, Type};
 use tokio::{
@@ -22,6 +26,8 @@ use tokio::{
 };
 
 use crate::bluetooth::l2cap::{L2CapSender, Packet};
+
+mod playback;
 
 const START: &[u8] = &[
    0x04, 0, 0x04, 0, 0x58, 0, 0, 0, 9, 0, 0, 1, 0x82, 0, 0, 0, 4, 0x96, 0,
@@ -127,21 +133,33 @@ async fn serve(
    recording: &mut bool,
 ) -> crate::error::Result<()> {
    let mut source = open_source(address, description)?;
+   let mut recovery = std::pin::pin!(Fuse::terminated());
    loop {
       tokio::select! {
+         _ = &mut recovery => {}
          demand = source.read_u8() => {
             let demand = match demand? {
                0 => false,
                1 => true,
                2 => {
                   warn!("{address}: No decoded HD microphone audio after retry. Reconnect to try again.");
+                  if !recovery.is_terminated() {
+                     recovery.await;
+                  }
                   return Ok(());
                }
                _ => return Err(io::Error::other("invalid HD microphone request").into()),
             };
             if demand != *recording {
+               // A rapid reopen or the decoder's STOP/START retry cancels pending recovery.
+               if demand {
+                  recovery.set(Fuse::terminated());
+               }
                sender.send(if demand { START } else { STOP }).await?;
                *recording = demand;
+               if !demand {
+                  recovery.set(playback::after_stop(address).fuse());
+               }
             }
          }
          packet = packets.recv() => {
