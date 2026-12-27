@@ -140,10 +140,15 @@ async fn private_pipewire() {
    // Reopening shortly after another STOP must cancel the pending restart.
    active(&mut first, true).await;
    expect_command(&mut commands, START).await;
-   active(&mut first, false).await;
-   expect_command(&mut commands, STOP).await;
-   first.kill().await.unwrap();
+   // Exit without pausing. The playback driver keeps the unlinked source running.
    second.kill().await.unwrap();
+   first.kill().await.unwrap();
+   time::timeout(
+      Duration::from_millis(2750),
+      expect_command(&mut commands, STOP),
+   )
+   .await
+   .expect("the last recorder exited but the HD mic is still capturing");
 
    // No decoded frames. Retry once in place, then stop the silent source.
    let mut stalled = consumer(&output, "stalled").await;

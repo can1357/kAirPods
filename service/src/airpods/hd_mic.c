@@ -17,6 +17,7 @@
 #include <math.h>
 #include <pipewire/pipewire.h>
 #include <spa/param/audio/format-utils.h>
+#include <spa/utils/string.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -46,8 +47,10 @@ typedef struct {
     struct pw_main_loop *main;
     struct pw_loop *loop;
     struct pw_stream *stream;
+    struct pw_registry *registry;
     struct spa_source *timer;
-    bool capturing, retried;
+    unsigned active_links;
+    bool recording, capturing, retried;
 
     float ring[RING_SIZE];
     size_t ring_read, ring_fill;
@@ -128,7 +131,7 @@ static void on_audio(void *data, int fd, uint32_t mask)
         pw_main_loop_quit(mic->main);
         return;
     }
-    if (pw_stream_get_state(mic->stream, NULL) != PW_STREAM_STATE_STREAMING)
+    if (!mic->recording)
         return;
 
     memset(buf + len, 0, AV_INPUT_BUFFER_PADDING_SIZE);
@@ -205,7 +208,7 @@ static void on_timeout(void *data, uint64_t expirations)
     (void)expirations;
     HdMic *mic = data;
     demand(mic, false);
-    if (pw_stream_get_state(mic->stream, NULL) != PW_STREAM_STATE_STREAMING)
+    if (!mic->recording)
         return;
 
     /* A successful START write does not mean the earbuds are sending audio. */
@@ -232,19 +235,21 @@ static void on_error(void *data, uint32_t id, int seq, int res, const char *mess
         pw_main_loop_quit(mic->main);
 }
 
-static void on_state(void *data, enum pw_stream_state old,
-                     enum pw_stream_state state, const char *error)
+/* A running Bluetooth sink can drive an unlinked source. Only active links
+ * to a streaming source count as recorders. All events run on this loop. */
+static void update_recording(HdMic *mic)
 {
-    (void)error;
-    HdMic *mic = data;
-    if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED) {
-        pw_main_loop_quit(mic->main);
-    } else if (state == PW_STREAM_STATE_STREAMING) {
+    bool active = mic->active_links > 0 &&
+                  pw_stream_get_state(mic->stream, NULL) == PW_STREAM_STATE_STREAMING;
+    if (active == mic->recording)
+        return;
+    mic->recording = active;
+    if (active) {
         mic->retried = false;
         mic->gain = MAX_GAIN;
         demand(mic, true);
         arm_timer(mic, AUDIO_TIMEOUT);
-    } else if (old == PW_STREAM_STATE_STREAMING) {
+    } else {
         /* Only the radio command gets a grace period. Discard audio immediately. */
         pw_stream_flush(mic->stream, false);
         reset_audio(mic);
@@ -252,6 +257,82 @@ static void on_state(void *data, enum pw_stream_state old,
     }
 }
 
+static void on_state(void *data, enum pw_stream_state old,
+                     enum pw_stream_state state, const char *error)
+{
+    (void)old;
+    (void)error;
+    HdMic *mic = data;
+    if (state == PW_STREAM_STATE_ERROR || state == PW_STREAM_STATE_UNCONNECTED)
+        pw_main_loop_quit(mic->main);
+    else
+        update_recording(mic);
+}
+
+typedef struct {
+    HdMic *mic;
+    struct pw_proxy *proxy;
+    struct spa_hook listener, proxy_listener;
+    bool active;
+} Recorder;
+
+static void set_active(Recorder *rec, bool active)
+{
+    if (rec->active == active)
+        return;
+    rec->active = active;
+    if (active)
+        rec->mic->active_links++;
+    else
+        rec->mic->active_links--;
+    if (rec->mic->stream)
+        update_recording(rec->mic);
+}
+
+static void link_info(void *data, const struct pw_link_info *info)
+{
+    set_active(data, info->state == PW_LINK_STATE_ACTIVE);
+}
+
+static void link_removed(void *data)
+{
+    Recorder *rec = data;
+    set_active(rec, false);
+    pw_proxy_destroy(rec->proxy);
+}
+
+static void on_global(void *data, uint32_t id, uint32_t permissions, const char *type,
+                      uint32_t version, const struct spa_dict *props)
+{
+    (void)permissions;
+    HdMic *mic = data;
+    if (!props || strcmp(type, PW_TYPE_INTERFACE_Link) != 0)
+        return;
+    const char *output = spa_dict_lookup(props, PW_KEY_LINK_OUTPUT_NODE);
+    uint32_t node;
+    if (!output || !spa_atou32(output, &node, 10) || node != pw_stream_get_node_id(mic->stream))
+        return;
+
+    static const struct pw_proxy_events proxy_events = {
+        PW_VERSION_PROXY_EVENTS, .removed = link_removed,
+    };
+    static const struct pw_link_events link_events = {
+        PW_VERSION_LINK_EVENTS, .info = link_info,
+    };
+    struct pw_link *link = pw_registry_bind(mic->registry, id, type,
+                                            SPA_MIN(version, (uint32_t)PW_VERSION_LINK), sizeof(Recorder));
+    if (!link)
+        return;
+    struct pw_proxy *proxy = (struct pw_proxy *)link;
+    Recorder *rec = pw_proxy_get_user_data(proxy);
+    *rec = (Recorder){ .mic = mic, .proxy = proxy };
+    pw_proxy_add_listener(proxy, &rec->proxy_listener, &proxy_events, rec);
+    pw_link_add_listener(link, &rec->listener, &link_events, rec);
+}
+
+static const struct pw_registry_events registry_events = {
+    PW_VERSION_REGISTRY_EVENTS, .global = on_global,
+};
 static const struct pw_core_events core_events = {
     PW_VERSION_CORE_EVENTS, .error = on_error,
 };
@@ -261,7 +342,7 @@ static const struct pw_stream_events stream_events = {
 
 static int run_source(HdMic *mic, struct pw_core *core, const char *node, const char *description)
 {
-    struct spa_hook core_listener, stream_listener;
+    struct spa_hook core_listener, stream_listener, registry_listener;
     pw_core_add_listener(core, &core_listener, &core_events, mic);
     mic->stream = pw_stream_new(core, "kAirPods HD microphone",
         pw_properties_new(PW_KEY_MEDIA_TYPE, "Audio",
@@ -269,7 +350,6 @@ static int run_source(HdMic *mic, struct pw_core *core, const char *node, const 
                           PW_KEY_NODE_NAME, node,
                           PW_KEY_NODE_DESCRIPTION, description,
                           PW_KEY_MEDIA_ICON_NAME, "audio-headset",
-                          /* Let PipeWire track active clients, including pause and resume. */
                           PW_KEY_NODE_PAUSE_ON_IDLE, "true",
                           PW_KEY_PRIORITY_SESSION, "1",
                           NULL));
@@ -294,10 +374,19 @@ static int run_source(HdMic *mic, struct pw_core *core, const char *node, const 
     if (result < 0)
         goto done;
 
+    mic->registry = pw_core_get_registry(core, PW_VERSION_REGISTRY, 0);
+    if (!mic->registry) {
+        result = -ENOMEM;
+        goto done;
+    }
+    pw_registry_add_listener(mic->registry, &registry_listener, &registry_events, mic);
     result = pw_main_loop_run(mic->main);
+    spa_hook_remove(&registry_listener);
+    pw_proxy_destroy((struct pw_proxy *)mic->registry);
 done:
     if (mic->stream)
         pw_stream_destroy(mic->stream);
+    mic->stream = NULL;
     spa_hook_remove(&core_listener);
     return result;
 }

@@ -17,7 +17,14 @@ EOF
 chmod +x "$runtime/pactl"
 export PATH="$runtime:$PATH"
 mkdir -p "$XDG_CONFIG_HOME/pipewire/client.conf.d"
-echo 'stream.properties = { adapter.auto-port-config = { mode = dsp } }' > "$XDG_CONFIG_HOME/pipewire/client.conf.d/ports.conf"
+cat > "$XDG_CONFIG_HOME/pipewire/client.conf.d/ports.conf" <<'EOF'
+stream.properties = { adapter.auto-port-config = { mode = dsp } }
+# Reproduce an A2DP driver keeping the mic node running after the recorder exits.
+stream.rules = [
+    { matches = [ { node.name = "~kairpods_hd_mic.*" } ]
+      actions = { update-props = { node.always-process = true } } }
+]
+EOF
 cat > "$runtime/test.conf" <<'EOF'
 context.properties = { core.daemon = true core.name = kairpods-test }
 context.spa-libs = {
