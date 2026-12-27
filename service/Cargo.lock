@@ -1004,6 +1004,7 @@ name = "kairpodsd"
 version = "0.3.0"
 dependencies = [
  "bluer",
+ "cc",
  "crossbeam",
  "dirs",
  "env_logger",
@@ -1013,11 +1014,13 @@ dependencies = [
  "hex",
  "log",
  "parking_lot",
+ "pkg-config",
  "rand",
  "serde",
  "serde_json",
  "smallvec",
  "smol_str",
+ "socket2",
  "strum 0.27.2",
  "tempfile",
  "thiserror",

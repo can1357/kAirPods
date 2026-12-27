@@ -18,6 +18,7 @@ Native **AirPods®** integration for **KDE Plasma 6** powered by a modern, low-l
 - 🔋 **Real-time battery monitoring** for AirPods, AirPods Max, case, and individual earbuds
 - 🔇 **Noise control** switching between ANC, Transparency, and Off modes
 - 👂 **Ear detection** status and control
+- 🎙️ [**HD microphone**](#hd-microphone-experimental) (optional) keeps A2DP playback active while recording on compatible AirPods
 - ⏯️ **Auto play/pause** - Automatically pauses media when AirPods are removed and resumes when reinserted
 - 🪫 **System battery reporting** - exports the AirPods level to BlueZ, so UPower and desktop battery indicators show it (disable with `export_bluez_battery = false` in `~/.config/kairpods/config.toml`)
 - 🎨 **Native Plasma integration** with theme-aware panel widget
@@ -130,6 +131,51 @@ missing, put at least one earbud in the case, open the lid, and wait for an
 update. The case level may disappear again when neither earbud is in the case.
 
 ---
+
+## HD microphone (experimental)
+
+This optional service feature publishes a separate **AirPods name (HD)**
+input in PipeWire. It uses the AirPods' AAC-ELD microphone stream over the
+existing Bluetooth control connection. The headset must support this
+undocumented stream. Playback keeps its A2DP codec, including SBC or AAC
+when provided by your distribution.
+
+The default build and installer leave this feature out. To try it with an
+existing installation, install the [build prerequisites](#-development-packages)
+and the additional development libraries for PipeWire and FFmpeg. On Debian
+or Ubuntu, use packages from the same suite as your installed audio stack.
+
+```sh
+sudo apt install libpipewire-0.3-dev libavcodec-dev libavutil-dev
+cd service
+cargo build --locked --release --features hd-mic
+```
+
+Set `hd_mic = true` at the top level of `~/.config/kairpods/config.toml`.
+For a temporary test, stop the installed service, then run the new binary in
+the foreground. Close other AirPods control daemons first.
+
+```sh
+systemctl --user stop kairpodsd.service
+./target/release/kairpodsd
+```
+
+Select **High Fidelity Playback (A2DP)** and the input ending in **(HD)**
+in Plasma's Sound settings. Choosing the ordinary Bluetooth microphone can
+still switch to call audio. The first link to the HD input starts capture.
+This includes input level meters. Audio is discarded as soon as the last
+link closes, with a two-second delay before sending the stop command to
+avoid repeated starts when apps reopen their input.
+
+To finish the test, press Ctrl+C, remove the setting and run
+`systemctl --user start kairpodsd.service`. To test without hardware,
+run `cargo test --locked --features hd-mic` and `tests/hd-mic.sh` from
+`service/`. The latter uses a private server and needs `pipewire`,
+`pw-cat` and `pw-link`.
+
+Protocol credit goes to [LibrePods and LuanAdemi](https://github.com/librepods-org/librepods/pull/655).
+The PipeWire and FFmpeg implementation and test fixture are adapted from
+[EarPort](https://github.com/Anoryth/earport/tree/d77e0d30c9deeca5a3b8b6236416e5b4d680994e/daemon).
 
 ## 🛠️ Troubleshooting
 

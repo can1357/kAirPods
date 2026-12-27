@@ -31,8 +31,8 @@ use crate::{
       protocol::{
          BatteryInfo, EarDetectionStatus, FeatureBitmap, FeatureCmd, FeatureId, HDR_ACK_FEATURES,
          HDR_ACK_HANDSHAKE, HDR_BATTERY_STATE, HDR_EAR_DETECTION, HDR_METADATA, HDR_NOISE_CTL,
-         NoiseControlMode, PKT_HANDSHAKE, PKT_REQUEST_NOTIFY, PKT_SET_FEATURES,
-         build_control_packet,
+         NoiseControlMode, PKT_HANDSHAKE, PKT_REQUEST_NOTIFY, build_control_packet,
+         set_features_packet,
       },
       recognition::NoiseCapabilities,
    },
@@ -286,7 +286,11 @@ impl AirPods {
    /// Establishes an L2CAP connection to the `AirPods` device.
    ///
    /// Returns a join handle that resolves when the connection is closed.
-   pub async fn connect(&self, event_tx: &EventSender) -> Result<JoinHandle<Option<AirPodsError>>> {
+   pub async fn connect(
+      &self,
+      event_tx: &EventSender,
+      hd_mic: bool,
+   ) -> Result<JoinHandle<Option<AirPodsError>>> {
       info!("Connecting to AirPods at {}", self.address());
       let mut conn = self.0.conn.write().await;
       let _ = conn.take();
@@ -295,10 +299,17 @@ impl AirPods {
       let mut jset = JoinSet::new();
 
       // Perform handshake
-      let (receiver, sender) = self.start_connection(&mut jset).await?;
+      let (receiver, sender) = self.start_connection(&mut jset, hd_mic).await?;
 
       // Start packet processor with direct access to fields
-      let jhandle = self.start_packet_processor(receiver, event_tx.clone());
+      let jhandle = self.start_packet_processor(
+         receiver,
+         event_tx.clone(),
+         #[cfg(feature = "hd-mic")]
+         hd_mic.then(|| {
+            super::hd_mic::Microphone::new(&mut jset, sender.clone(), self.address(), &self.name())
+         }),
+      );
 
       // Store connection state
       *conn = Some(ConnectionState { sender, jset });
@@ -345,6 +356,7 @@ impl AirPods {
    async fn start_connection(
       &self,
       jset: &mut JoinSet<()>,
+      hd_mic: bool,
    ) -> Result<(L2CapReceiver, L2CapSender)> {
       async fn wait_for_ack<T>(tx: &mut oneshot::Receiver<T>) -> Result<T> {
          time::timeout(Duration::from_secs(5), tx)
@@ -378,7 +390,7 @@ impl AirPods {
       }
 
       // Send features
-      if let Err(e) = sender.send(PKT_SET_FEATURES).await {
+      if let Err(e) = sender.send(&set_features_packet(hd_mic)).await {
          error!("Failed to send features: {e:?}");
          return Err(e);
       } else if let Err(e) = wait_for_ack(&mut feat_ack_rx).await {
@@ -429,6 +441,7 @@ impl AirPods {
       &self,
       mut rx: l2cap::L2CapReceiver,
       event_tx: EventSender,
+      #[cfg(feature = "hd-mic")] mut mic: Option<super::hd_mic::Microphone>,
    ) -> JoinHandle<Option<AirPodsError>> {
       let addr = self.address();
       let weak = WeakAirPods::new(self);
@@ -437,8 +450,21 @@ impl AirPods {
          loop {
             match rx.recv().await {
                Ok(packet) => {
+                  if packet.starts_with(super::protocol::HDR_MIC) {
+                     #[cfg(feature = "hd-mic")]
+                     if let Some(mic) = &mic {
+                        mic.audio(packet);
+                     }
+                     continue;
+                  }
                   if let Some(this) = weak.upgrade() {
-                     this.process_packet(addr, packet, &event_tx);
+                     this.process_packet(
+                        addr,
+                        packet,
+                        &event_tx,
+                        #[cfg(feature = "hd-mic")]
+                        mic.as_mut(),
+                     );
                   } else {
                      warn!("{addr}: Airpod instance was dropped");
                      break;
@@ -497,11 +523,21 @@ impl AirPods {
       }
    }
 
-   fn process_packet(&self, address: Address, packet: Packet, event_tx: &EventSender) {
+   fn process_packet(
+      &self,
+      address: Address,
+      packet: Packet,
+      event_tx: &EventSender,
+      #[cfg(feature = "hd-mic")] mic: Option<&mut super::hd_mic::Microphone>,
+   ) {
       // Battery status
       if packet.starts_with(HDR_BATTERY_STATE) {
          match parser::parse_battery_status(&packet) {
             Ok(battery) => {
+               #[cfg(feature = "hd-mic")]
+               if let Some(mic) = mic {
+                  mic.ready();
+               }
                debug!(
                   "Battery updated for {}: L:{}% R:{}% C:{}%",
                   address, battery.left.level, battery.right.level, battery.case.level
